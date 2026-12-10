@@ -1,7 +1,7 @@
 CC      = cc
 CFLAGS  = -std=gnu11 -O2 -Wall -Wextra
 TARGET  = candles
-SRC     = main.c terminal.c settings.c state.c stock.c data.c indicators.c chart.c menu.c grabber.c live.c regression.c regression_math.c residuals.c swing.c
+SRC     = main.c terminal.c settings.c state.c stock.c data.c indicators.c chart.c menu.c agent_keys.c grabber.c live.c regression.c regression_math.c residuals.c swing.c
 OBJ     = $(SRC:.c=.o)
 PYTHON ?= python3
 TEST_BUILD ?= tests/bin

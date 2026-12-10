@@ -1,9 +1,11 @@
 #ifndef GRABBER_H
 #define GRABBER_H
 
+#include <limits.h>
 #include <stddef.h>
 #include <sys/types.h>
 
+#include "agent_keys.h"
 #include "settings.h"
 
 /* Runs grabber.py (the yfinance helper) as a separate process and reads what
@@ -11,7 +13,11 @@
  * with the keyboard and calls grab_poll() when it has input.
  *
  * Two jobs: the history (one run, ends by itself) and live (runs until
- * stopped, one reading every 60 seconds). Only one job runs at a time. */
+ * stopped, one reading every 60 seconds). Only one job runs at a time.
+ *
+ * A separate Grabber can run dataset_agent.py, the same way, for the dataset
+ * agent: it reports its progress and leaves a CSV in a temporary folder, which
+ * is removed when the job is stopped. */
 
 typedef enum { MARKET_OPEN, MARKET_PRE, MARKET_POST, MARKET_CLOSED } MarketState;
 
@@ -27,6 +33,10 @@ typedef enum {
     GRAB_IDLE,              /* nothing new */
     GRAB_HISTORY,           /* the history is complete: days rows are in csv */
     GRAB_READING,           /* a live reading is in reading */
+    GRAB_STATUS,            /* dataset agent: its progress is in status */
+    GRAB_DATASET,           /* dataset agent: the CSV is ready at dataset_path */
+    GRAB_GAVE_UP,           /* dataset agent: it decided against a dataset; why is in err */
+    GRAB_ITEMS,             /* dataset agent: days entries of a list, one a line, in csv */
     GRAB_ERROR,             /* something failed: the text is in err */
     GRAB_ENDED              /* the helper is gone; err says why */
 } GrabEvent;
@@ -36,6 +46,7 @@ typedef struct {
     int    fd;              /* the helper's output; -1 when nothing runs */
     int    wfd;             /* the helper's input; closing it tells it to stop */
     int    history;         /* 1 while the job is the history */
+    int    dataset;         /* 1 while the job is the dataset agent */
     int    eof;
 
     char  *buf;             /* what was read and not yet taken apart */
@@ -47,6 +58,10 @@ typedef struct {
     int    replace_csv;     /* history found a split: csv is the whole fresh history */
 
     LiveReading reading;    /* valid after GRAB_READING */
+    char   status[256];     /* dataset agent: what it is doing */
+    char   dataset_note[256];   /* dataset agent: facts about the dataset, by program */
+    char   dataset_description[512];    /* dataset agent: its words about the dataset */
+    char   dataset_path[PATH_MAX];
     char   err[512];        /* the last error the helper reported */
     char   noise[256];      /* the last line that was not a message (its own complaints) */
 } Grabber;
@@ -63,6 +78,19 @@ int  grab_start_history(Grabber *g, const Settings *cfg, const char *ticker,
 int  grab_start_live(Grabber *g, const Settings *cfg, const char *ticker,
                      char *err, size_t errn);
 
+/* Start the dataset agent (cfg->dataset_agent) with this key and its model on a
+ * description of the dataset. reasoning is a level, or "" for the model's default. */
+int  grab_start_dataset(Grabber *g, const Settings *cfg, const AgentKey *key, const char *reasoning,
+                        const char *request, char *err, size_t errn);
+
+/* Ask the agent which models this key can use. */
+int  grab_start_models(Grabber *g, const Settings *cfg, const AgentKey *key,
+                       char *err, size_t errn);
+
+/* Ask the agent which reasoning levels this key's model offers. */
+int  grab_start_reasoning(Grabber *g, const Settings *cfg, const AgentKey *key,
+                          char *err, size_t errn);
+
 /* The descriptor to watch for input, -1 if no job runs. */
 int  grab_fd(const Grabber *g);
 
@@ -75,5 +103,8 @@ void grab_stop(Grabber *g);
 
 /* Where grabber.py is when settings do not say: beside the running program. */
 void grab_default_script(char *out, size_t n, const char *argv0);
+
+/* And dataset_agent.py, the same way. */
+void grab_default_agent_script(char *out, size_t n, const char *argv0);
 
 #endif

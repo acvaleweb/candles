@@ -59,18 +59,17 @@ static int prompt_prefix_width(const char *text,size_t bytes)
     return width;
 }
 
-void menu_draw_prompt(const Settings *cfg,const char *label,const char *buf,size_t cursor)
+/* One line of input from col up to end: label, then the text around the cursor. */
+static void draw_input(const Settings *cfg,int row,int col,int end,int label_end,const char *label,const char *buf,size_t cursor)
 {
-    int row=term_rows()-1,cols=term_cols(),col=1;
-    term_fill(row,0,1,cols,cfg->background);
     for(const char *p=label;*p;) {
         int count=cp_len(p);char glyph[8];if(count>7)break;
         memcpy(glyph,p,(size_t)count);glyph[count]=0;int width=term_text_width(glyph);
-        if(col+width>cols/2)break;
+        if(col+width>label_end)break;
         term_text(row,col,glyph,cfg->muted,cfg->background);col+=width;p+=count;
     }
     size_t len=strlen(buf);if(cursor>len)cursor=len;
-    int available=cols-col-2;if(available<0)return;
+    int available=end-col-1;if(available<0)return;
     size_t start=0;int before=prompt_prefix_width(buf,cursor);
     while(start<cursor&&before>available){size_t count=(size_t)cp_len(buf+start);before-=prompt_prefix_width(buf+start,count);start+=count;}
     int pos=0;
@@ -85,15 +84,32 @@ void menu_draw_prompt(const Settings *cfg,const char *label,const char *buf,size
     term_put(row,col+before,glyph,cfg->background,cfg->text);
 }
 
-int menu_prompt(const Settings *cfg, DrawFn draw, void *ctx, const char *label,
-                char *buf, size_t n)
+void menu_draw_prompt(const Settings *cfg,const char *label,const char *buf,size_t cursor)
+{
+    int row=term_rows()-1,cols=term_cols();
+    term_fill(row,0,1,cols,cfg->background);
+    draw_input(cfg,row,1,cols-1,cols/2,label,buf,cursor);
+}
+
+static int prompt_loop(const Settings *cfg, DrawFn draw, void *ctx, const char *label,
+                       char *buf, size_t n, int masked)
 {
     size_t cursor = strlen(buf);
 
     for (;;) {
         draw(ctx);
 
-        menu_draw_prompt(cfg,label,buf,cursor);
+        if (masked) {                           /* one star a byte: the cursor still fits */
+            char stars[1024];
+            size_t len = strlen(buf);
+            if (len >= sizeof stars)
+                len = sizeof stars - 1;
+            memset(stars, '*', len);
+            stars[len] = '\0';
+            menu_draw_prompt(cfg, label, stars, cursor);
+        } else {
+            menu_draw_prompt(cfg,label,buf,cursor);
+        }
         term_end_frame();
 
         int k = term_read_key();
@@ -107,6 +123,156 @@ int menu_prompt(const Settings *cfg, DrawFn draw, void *ctx, const char *label,
             continue;
         }
         menu_edit_key(buf,n,&cursor,k);
+    }
+}
+
+int menu_prompt(const Settings *cfg, DrawFn draw, void *ctx, const char *label,
+                char *buf, size_t n)
+{
+    return prompt_loop(cfg, draw, ctx, label, buf, n, 0);
+}
+
+int menu_prompt_secret(const Settings *cfg, DrawFn draw, void *ctx, const char *label,
+                       char *buf, size_t n)
+{
+    return prompt_loop(cfg, draw, ctx, label, buf, n, 1);
+}
+
+/* ---------- dialogs ---------- */
+
+#define DIALOG_LINES 24
+#define DIALOG_WIDTH 72
+
+/* Breaks text at spaces to fit width columns. Returns how many lines; each is
+ * lines[i], copied, at most sizeof lines[i]-1 bytes. */
+static int wrap_text(const char *text, int width, char lines[][256], int max)
+{
+    int count = 0;
+    while (*text && count < max) {
+        while (*text == ' ')
+            text++;
+        if (!*text)
+            break;
+        const char *p = text, *fit = NULL;
+        int used = 0;
+        size_t size = sizeof lines[0] - 8;
+        while (*p) {
+            int n = cp_len(p);
+            char glyph[8];
+            if (n > 7 || (size_t)(p - text) + (size_t)n > size)
+                break;
+            memcpy(glyph, p, (size_t)n);
+            glyph[n] = 0;
+            used += term_text_width(glyph);
+            if (used > width)
+                break;
+            p += n;
+            if (*p == ' ' || !*p)
+                fit = p;
+        }
+        if (!*p)
+            fit = p;
+        if (!fit)                       /* one word wider than the line */
+            fit = p > text ? p : text + cp_len(text);
+        memcpy(lines[count], text, (size_t)(fit - text));
+        lines[count][fit - text] = 0;
+        count++;
+        text = fit;
+    }
+    return count;
+}
+
+/* A box in the middle of the screen: wrapped text, then muted facts, then either
+ * an input line or just the hint. */
+static void draw_dialog(const Settings *cfg, const char *title, const char *text, const char *facts,
+                        const char *label, const char *buf, size_t cursor, const char *hint)
+{
+    char text_lines[DIALOG_LINES][256], fact_lines[DIALOG_LINES][256];
+    int rows = term_rows(), cols = term_cols(), w = DIALOG_WIDTH;
+    Color bg = cfg->background;
+
+    if (w > cols - 4)
+        w = cols - 4;
+    if (w < 10)
+        w = 10;
+    int nt = wrap_text(text, w - 2, text_lines, DIALOG_LINES);
+    int nf = facts && facts[0] ? wrap_text(facts, w - 2, fact_lines, DIALOG_LINES) : 0;
+    int h = nt + (nf ? nf + 1 : 0) + (label ? 2 : 0) + 2;
+    if (h > rows - 4) {                 /* the input and hint matter most: cut the text */
+        nt -= h - (rows - 4);
+        if (nt < 0)
+            nt = 0;
+        h = nt + (nf ? nf + 1 : 0) + (label ? 2 : 0) + 2;
+    }
+    int x0 = (cols - (w + 2)) / 2, y0 = (rows - (h + 2)) / 2;
+
+    term_fill(y0, x0, h + 2, w + 2, bg);
+    term_put(y0, x0, "┌", cfg->border, bg);
+    term_put(y0, x0 + w + 1, "┐", cfg->border, bg);
+    term_put(y0 + h + 1, x0, "└", cfg->border, bg);
+    term_put(y0 + h + 1, x0 + w + 1, "┘", cfg->border, bg);
+    for (int c = 1; c <= w; c++) {
+        term_put(y0, x0 + c, "─", cfg->border, bg);
+        term_put(y0 + h + 1, x0 + c, "─", cfg->border, bg);
+    }
+    for (int r = 1; r <= h; r++) {
+        term_put(y0 + r, x0, "│", cfg->border, bg);
+        term_put(y0 + r, x0 + w + 1, "│", cfg->border, bg);
+    }
+    char tbuf[128];
+    snprintf(tbuf, sizeof tbuf, " %s ", title);
+    term_text(y0, x0 + 2, tbuf, cfg->text, bg);
+
+    int row = y0 + 2;
+    for (int i = 0; i < nt; i++)
+        term_text(row++, x0 + 2, text_lines[i], cfg->text, bg);
+    if (nf) {
+        row++;
+        for (int i = 0; i < nf; i++)
+            term_text(row++, x0 + 2, fact_lines[i], cfg->muted, bg);
+    }
+    if (label) {
+        row++;
+        draw_input(cfg, row++, x0 + 2, x0 + w, x0 + w / 2, label, buf, cursor);
+    }
+    term_text(y0 + h, x0 + 2, hint, cfg->muted, bg);
+}
+
+int menu_dialog_prompt(const Settings *cfg, DrawFn draw, void *ctx, const char *title, const char *text,
+                       const char *facts, const char *label, char *buf, size_t n)
+{
+    size_t cursor = strlen(buf);
+    for (;;) {
+        draw(ctx);
+        draw_dialog(cfg, title, text, facts, label, buf, cursor, "Enter saves, Esc discards");
+        term_end_frame();
+
+        int k = term_read_key();
+        if (k == KEY_RESIZE)
+            continue;
+        if (k == KEY_EOF)
+            return -1;
+        if (k == KEY_ESC || k == 3)
+            return 0;
+        if (k == '\r' || k == '\n') {
+            if (buf[0])
+                return 1;
+            continue;
+        }
+        menu_edit_key(buf, n, &cursor, k);
+    }
+}
+
+void menu_dialog(const Settings *cfg, DrawFn draw, void *ctx, const char *title, const char *text)
+{
+    for (;;) {
+        draw(ctx);
+        draw_dialog(cfg, title, text, NULL, NULL, NULL, 0, "Press any key");
+        term_end_frame();
+
+        int k = term_read_key();
+        if (k != KEY_RESIZE && k != KEY_MOUSE)
+            return;
     }
 }
 

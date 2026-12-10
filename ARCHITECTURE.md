@@ -8,6 +8,22 @@ The [README](README.md) is the user manual. This document describes the current 
 
 Regression generation reloads the selected daily CSV/data files. `regression.c` aligns dates, applies previous-close matching, point sampling, change endpoints, zero filters, and logs. It passes finite paired arrays to `regression_math.c`, applies model-selection policy, then opens a viewer. The viewers and graph file handling remain in `regression.c`.
 
+## Dataset agent
+
+`dataset_agent.py` is a separate process started by `grabber.c` on its own `Grabber`, using the same line protocol as `grabber.py`. It uses only the Python standard library and calls the vendor's HTTP API directly.
+
+Vendors sit behind a small interface in the helper: a list of model names, the reasoning levels of a model, one completion with tools, and web search, using neutral message and tool shapes. The agent loop knows nothing else about a vendor, and no model name is written in the code: names come from the vendor's list. Adding a vendor means a new class in `VENDORS` and an entry in `agent_vendors` in `agent_keys.c`; a test checks that the two tables agree.
+
+`agent_keys.c` owns the registry: user-named keys, the active key, each key's model, and the reasoning level of each key and model pair, in a `0600` file that is not encrypted. It does not know kinds of keys. The C side loads the registry only when needed and wipes its copy. The helper gets the key as the first line of its input, never as an argument, and keeps it only in memory. API calls refuse redirects, because `urllib` would otherwise repeat the `Authorization` header to the new host, and a base URL override must be `https` or this machine.
+
+The agent has no time limits: calls wait until they finish or the user cancels from `main.c`, which stops the process and any commands. The number of model turns comes from `agent_max_steps`.
+
+The model works through a shell in a temporary directory, not through data-specific tools: `run_command`, `web_search`, `finish` and `give_up`. Commands run under Landlock, entered by `Sandbox` in the child just before `exec`, with an environment built from nothing. Rules grant writes in the working directory and reads of system programs and libraries. A Landlock rule grants a whole tree, so library folders are granted entry by entry, leaving out `site-packages`, `dist-packages`, `ensurepip`, and Debian's `python3` folder; `/usr/local` is not granted at all. Python's library folder additionally has a list-only rule, because imports need to list it. Each run first proves the sandbox holds, using a canary file outside it, and refuses to continue if not. There is no fallback to running unconfined. The network is open by design, so commands can reach local addresses.
+
+The helper itself stays outside the sandbox, because it holds the key. It therefore never opens paths in the working directory, where a symbolic link could redirect it: it reads and writes there only through sandboxed commands. API calls refuse redirects, and the key is never in the model's messages or the commands' environment.
+
+The model ends a run with `finish` or `give_up`; a reply with no tool call is first answered with a request to carry on. `finish` validates the file and writes a normalized CSV and a `.sources.txt`, including every command, beside the working directory. `main.c` waits in a modal loop, shows a dialog with the model's description and the computed row count and date range, then imports the CSV through `data_import_as` under the chosen name, the same path as a user-selected file, before stopping the helper, which removes the folder. Text from the network is stripped of control characters before it reaches the terminal. Provenance is only what the model states and the recorded commands; the program cannot verify it.
+
 ## Numerical boundary
 
 `regression_types.h` has no terminal, menu, stock, or settings dependencies. It defines `RegressionModel`, `RegressionGraph`, and model-family identifiers. The graph owns its x/y/fitted arrays; `regression_graph_free()` releases them. Numerical functions borrow these arrays and do not save state or perform terminal I/O.
@@ -43,17 +59,19 @@ Regression form persistence currently uses a positional, versioned record inside
 | [stock.c](stock.c) | Stock folder scanning, CSV parsing/writing, candle aggregation. |
 | [indicators.c](indicators.c) | Volume mean, Bollinger bands, and RSI calculations. |
 | [swing.c](swing.c) | Swing strategies and indicator CSV export. |
-| [data.c](data.c) | Two-column data import, scanning, and loading. |
+| [data.c](data.c) | Two-column data import, scanning, loading, and agent source notes. |
 | [regression.c](regression.c) | Regression form, sample construction, model selection, graph files, and viewers. |
 | [regression_math.c](regression_math.c) | Numerical fitting, evaluation, coefficient/F tests, confidence and prediction intervals. |
 | [regression_types.h](regression_types.h) | Model family identifiers and plain model/graph data structures. |
 | [regression_math.h](regression_math.h) | Numerical API and inference result types; independent of terminal/configuration headers. |
 | [residuals.c](residuals.c) | Residual statistics, Shapiro–Wilk normality test, density histogram. |
 | [scale.h](scale.h) | Shared vertical label spacing. |
-| [menu.c](menu.c) | Prompts, selection menus, searchable pickers. |
-| [settings.c](settings.c) | Configuration defaults and parsing. |
+| [menu.c](menu.c) | Prompts, masked prompts, selection menus, searchable pickers, centered dialogs. |
+| [settings.c](settings.c) | Configuration defaults and parsing, including helper paths and `agent_max_steps`. |
 | [state.c](state.c) | Saved folder/ticker, chart profiles, regression form. |
 | [grabber.c](grabber.c) | Starting and communicating with the Python helper. |
 | [grabber.py](grabber.py) | History/live requests, exchange-session state, split checks. |
+| [dataset_agent.py](dataset_agent.py) | Vendor interface and Mistral, the agent's tool loop, the Landlock sandbox, validation of the delivered file. |
+| [agent_keys.c](agent_keys.c) | Registry of named API keys, the active key, each key's model, and reasoning per key and model. |
 | [live.c](live.c) | Applying live readings to in-memory stock candles. |
 | [Makefile](Makefile) | Build, clean, and automated checks. |

@@ -100,8 +100,34 @@ static void imported_data(void)
     CHECK(data_load(&data,test_root,"missing.csv","Missing",error,sizeof error)==-1);
 }
 
+static void data_import_with_a_chosen_name(void)
+{
+    char source[8192],name[256],error[512]; test_path(source,sizeof source,"temporary_name.csv");
+    test_write("temporary_name.csv","date,value\n2025-01-02,1\n");
+    CHECK(!data_import_as(test_root,source,"my rates ../x.csv",name,sizeof name,error,sizeof error));
+    CHECK(!strcmp(name,"x"));
+    CHECK(!data_import_as(test_root,source,"chosen name",name,sizeof name,error,sizeof error));
+    CHECK(!strcmp(name,"chosen_name"));
+    char *saved=test_read("data/chosen_name.csv"); CHECK(strstr(saved,"2025-01-02,1")); free(saved);
+    CHECK(!data_import_as(test_root,source,"chosen name",name,sizeof name,error,sizeof error));
+    CHECK(!strcmp(name,"chosen_name_02"));
+}
+
+static void dataset_sources(void)
+{
+    char source[8192],error[512]; test_path(source,sizeof source,"sources input.txt");
+    test_write("sources input.txt","Source: https://example.org/data.csv\n");
+    CHECK(!data_save_sources(test_root,"fed_rates",source,error,sizeof error));
+    char *saved=test_read("data/fed_rates.sources.txt");
+    CHECK(strstr(saved,"example.org")); free(saved);
+    DataList list={0}; CHECK(!datalist_scan(&list,test_root,error,sizeof error));
+    for (int i=0;i<list.count;i++) CHECK(!strstr(list.files[i],"sources"));
+    datalist_free(&list);
+    CHECK(data_save_sources(test_root,"x","/no/such/file",error,sizeof error)==-1);
+}
+
 int main(void)
 {
     test_setup(); RUN(stock_csv_formats); RUN(append_replace_and_scan);
-    RUN(calendar_aggregation); RUN(imported_data); return test_done("CSV and calendar IO");
+    RUN(calendar_aggregation); RUN(imported_data); RUN(data_import_with_a_chosen_name); RUN(dataset_sources); return test_done("CSV and calendar IO");
 }

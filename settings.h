@@ -22,9 +22,12 @@ typedef struct {
 
     char   python[PATH_MAX];    /* the python that runs the helper; empty: python3 */
     char   grabber[PATH_MAX];   /* the helper script; empty: grabber.py beside the program */
+    char   dataset_agent[PATH_MAX]; /* the agent script; empty: dataset_agent.py beside the program */
 
     double swing_rsi_weight, swing_volume_weight, swing_bollinger_weight, swing_candle_weight;
     double swing_volume_base, swing_close_tolerance, swing_wick_ratio;
+
+    int    agent_max_steps; /* model turns the dataset agent may take */
 
     int    volume_ma_len;   /* mean volume length                    */
     int    bb_len;          /* bollinger length                      */

@@ -1,3 +1,4 @@
+#include "agent_keys.h"
 #include "chart.h"
 #include "data.h"
 #include "grabber.h"
@@ -418,6 +419,384 @@ static void live_service(App *a)
     }
 }
 
+/* ---------- dataset agent ---------- */
+
+/* The helper's CSV goes through the same import as a file the user chose, so it
+ * is validated and named like one. The helper removes its folder when stopped,
+ * so this must happen before grab_stop. */
+static void dataset_ready(App *a, const Grabber *g)
+{
+    char name[128], imported[256], err[512], sources[PATH_MAX];
+    const char *base = strrchr(g->dataset_path, '/');
+    size_t path_len = strlen(g->dataset_path), stem = path_len > 4 ? path_len - 4 : path_len;
+
+    base = base ? base + 1 : g->dataset_path;
+    snprintf(name, sizeof name, "%.*s", (int)(g->dataset_path + stem - base), base);
+    a->message[0] = '\0';
+    for (;;) {
+        int answer = menu_dialog_prompt(&a->cfg, redraw, a, "Dataset ready", g->dataset_description,
+                                        g->dataset_note, "Save as: ", name, sizeof name);
+        if (answer < 0)
+            return;
+        if (answer == 0) {
+            char *choices[] = { "Keep it", "Discard it" };
+            if (menu_select(&a->cfg, redraw, a, "Discard this dataset?", choices, 2, 0) == 1) {
+                set_message(a, "Dataset discarded");
+                return;
+            }
+            continue;
+        }
+        if (data_import_as(a->list.dir, g->dataset_path, name, imported, sizeof imported, err, sizeof err) == 0)
+            break;
+        set_message(a, "%s", err);              /* stay: the work must not be lost */
+    }
+    if (snprintf(sources, sizeof sources, "%.*s.sources.txt", (int)stem, g->dataset_path) < (int)sizeof sources &&
+        data_save_sources(a->list.dir, imported, sources, err, sizeof err) != 0) {
+        set_message(a, "Saved dataset %s, without its sources: %s", imported, err);
+        return;
+    }
+    set_message(a, "Saved dataset %s: %s", imported, g->dataset_note);
+}
+
+/* Waits for the agent to finish, for as long as it takes, showing what it is
+ * doing. Ctrl+C or Esc cancels. Live readings wait in their pipe meanwhile, and
+ * are taken in afterwards. Returns GRAB_DATASET or GRAB_ITEMS; anything else ended
+ * it, and the message says why. */
+static GrabEvent agent_wait(App *a, Grabber *g)
+{
+    char status[256] = "starting";
+    for (;;) {
+        set_message(a, "Agent: %s (Ctrl+C cancels)", status);
+        redraw(a);
+        term_end_frame();
+
+        int k = term_read_key_fd(grab_fd(g));
+        if (k == KEY_ESC || k == 3 || k == KEY_EOF) {
+            set_message(a, "Agent cancelled");
+            return GRAB_ENDED;
+        }
+        if (k != KEY_WAKE)
+            continue;
+        for (GrabEvent ev; (ev = grab_poll(g)) != GRAB_IDLE;) {
+            if (ev == GRAB_STATUS) {
+                snprintf(status, sizeof status, "%s", g->status);
+            } else if (ev == GRAB_DATASET || ev == GRAB_ITEMS) {
+                return ev;
+            } else if (ev == GRAB_GAVE_UP) {
+                a->message[0] = '\0';
+                menu_dialog(&a->cfg, redraw, a, "The agent gave up", g->err);
+                return GRAB_ENDED;
+            } else {                            /* GRAB_ERROR, GRAB_ENDED */
+                set_message(a, "%s", g->err);
+                return GRAB_ENDED;
+            }
+        }
+    }
+}
+
+/* The lines of the agent's list as menu items, in place, after first if it is not
+ * empty. selected is the one equal to current. The caller frees the array. */
+static char **agent_list(Grabber *g, char *first, const char *current, int *count, int *selected)
+{
+    char **items = malloc((size_t)(g->days + 1) * sizeof *items);
+    int n = 0;
+    if (!items)
+        return NULL;
+    *selected = 0;
+    if (first[0])
+        items[n++] = first;
+    for (char *line = g->csv; line && *line;) {
+        char *end = strchr(line, '\n');
+        if (end)
+            *end = '\0';
+        if (strcmp(line, current) == 0)
+            *selected = n;
+        items[n++] = line;
+        line = end ? end + 1 : NULL;
+    }
+    *count = n;
+    return items;
+}
+
+/* Fetches what the active key can use and offers it. The choice is the key's.
+ * Returns 1 if a model was chosen. */
+static int agent_pick_model(App *a, AgentKeys *keys)
+{
+    AgentKey *key = agent_keys_active(keys);
+    char err[512];
+    Grabber g;
+    int chosen = 0;
+
+    grab_init(&g);
+    if (!key)
+        return 0;
+    if (grab_start_models(&g, &a->cfg, key, err, sizeof err) != 0) {
+        set_message(a, "%s", err);
+        return 0;
+    }
+    if (agent_wait(a, &g) != GRAB_ITEMS) {
+        grab_stop(&g);
+        return 0;
+    }
+    a->message[0] = '\0';
+
+    int count = 0, selected = 0;
+    char **items = agent_list(&g, "", key->model, &count, &selected);
+    if (!items) {
+        set_message(a, "Out of memory");
+        grab_stop(&g);
+        return 0;
+    }
+    int pick = menu_pick_existing(&a->cfg, redraw, a, "Agent model", items, count, selected);
+    if (pick >= 0) {
+        if (agent_key_set_model(key, items[pick], err, sizeof err) != 0 ||
+            agent_keys_save(keys, err, sizeof err) != 0) {
+            set_message(a, "%s", err);
+        } else {
+            set_message(a, "%s now uses %s", key->name, key->model);
+            chosen = 1;
+        }
+    }
+    free(items);
+    grab_stop(&g);
+    return chosen;
+}
+
+/* Registers a key, makes it active, and goes on to choose its model. */
+static void agent_add_key(App *a, AgentKeys *keys)
+{
+    char name[128] = "", secret[1024] = "", err[512];
+    int vendor = 0;
+
+    if (agent_vendor_count > 1) {
+        char *vendors[AGENT_KEYS_MAX];
+        for (int i = 0; i < agent_vendor_count && i < AGENT_KEYS_MAX; i++)
+            vendors[i] = (char *)agent_vendors[i].label;
+        vendor = menu_select(&a->cfg, redraw, a, "Vendor", vendors, agent_vendor_count, 0);
+        if (vendor < 0)
+            return;
+    }
+    if (!menu_prompt(&a->cfg, redraw, a, "Name for this key: ", name, sizeof name))
+        return;
+    if (menu_prompt_secret(&a->cfg, redraw, a, "API key: ", secret, sizeof secret)) {
+        if (agent_keys_add(keys, agent_vendors[vendor].id, name, secret, err, sizeof err) != 0) {
+            set_message(a, "%s", err);
+        } else if (agent_keys_save(keys, err, sizeof err) != 0) {
+            agent_keys_remove(keys, keys->count - 1);
+            set_message(a, "%s", err);
+        } else {
+            agent_pick_model(a, keys);
+        }
+    }
+    agent_keys_wipe(secret, sizeof secret);
+}
+
+static void agent_remove_key(App *a, AgentKeys *keys, char *const *items)
+{
+    char err[512], confirm[128];
+    int index = menu_select(&a->cfg, redraw, a, "Remove which key?", items, keys->count, 0);
+    if (index < 0)
+        return;
+    snprintf(confirm, sizeof confirm, "Remove %s", keys->keys[index].name);
+    char *choices[] = { "Keep it", confirm };
+    if (menu_select(&a->cfg, redraw, a, "Are you sure?", choices, 2, 0) != 1)
+        return;
+    snprintf(confirm, sizeof confirm, "%s", keys->keys[index].name);
+    agent_keys_remove(keys, index);
+    if (agent_keys_save(keys, err, sizeof err) != 0)
+        set_message(a, "%s", err);
+    else
+        set_message(a, "Removed the key %s", confirm);
+}
+
+/* Shows the keys. Choosing one makes it the active key, which is remembered. */
+static void agent_keys_menu(App *a)
+{
+    AgentKeys keys;
+    char err[512], labels[AGENT_KEYS_MAX][128];
+    char *items[AGENT_KEYS_MAX + 2];
+
+    if (agent_keys_load(&keys, err, sizeof err) != 0) {
+        set_message(a, "%s", err);
+        return;
+    }
+    if (keys.count == 0) {
+        agent_add_key(a, &keys);
+        agent_keys_clear(&keys);
+        return;
+    }
+    int selected = 0;
+    for (int i = 0; i < keys.count; i++) {
+        int active = keys.keys[i].id == keys.active;
+        if (active)
+            selected = i;
+        snprintf(labels[i], sizeof labels[i], "%s %s (%s)", active ? "*" : " ", keys.keys[i].name,
+                 agent_vendor_label(keys.keys[i].vendor));
+        items[i] = labels[i];
+    }
+    items[keys.count] = "Add a key";
+    items[keys.count + 1] = "Remove a key";
+
+    int pick = menu_select(&a->cfg, redraw, a, "Agent keys", items, keys.count + 2, selected);
+    if (pick == keys.count) {
+        agent_add_key(a, &keys);
+    } else if (pick == keys.count + 1) {
+        agent_remove_key(a, &keys, items);
+    } else if (pick >= 0) {
+        keys.active = keys.keys[pick].id;
+        if (agent_keys_save(&keys, err, sizeof err) != 0)
+            set_message(a, "%s", err);
+        else if (!keys.keys[pick].model[0])
+            agent_pick_model(a, &keys);
+        else
+            set_message(a, "Using the key %s, model %s", keys.keys[pick].name, keys.keys[pick].model);
+    }
+    agent_keys_clear(&keys);
+}
+
+static void agent_model_menu(App *a)
+{
+    AgentKeys keys;
+    char err[512];
+
+    if (agent_keys_load(&keys, err, sizeof err) != 0) {
+        set_message(a, "%s", err);
+        return;
+    }
+    if (agent_keys_active(&keys))
+        agent_pick_model(a, &keys);
+    else
+        set_message(a, "Choose a key first (Agent key)");
+    agent_keys_clear(&keys);
+}
+
+/* Fetches the levels the active key's model offers. The choice is remembered for
+ * that key and that model. */
+static void agent_reasoning_menu(App *a)
+{
+    AgentKeys keys;
+    AgentKey *key;
+    char err[512], first[] = "Model default";
+    Grabber g;
+
+    if (agent_keys_load(&keys, err, sizeof err) != 0) {
+        set_message(a, "%s", err);
+        return;
+    }
+    key = agent_keys_active(&keys);
+    if (!key || !key->model[0]) {
+        set_message(a, "Choose a key and a model first");
+        agent_keys_clear(&keys);
+        return;
+    }
+    grab_init(&g);
+    if (grab_start_reasoning(&g, &a->cfg, key, err, sizeof err) != 0) {
+        set_message(a, "%s", err);
+    } else if (agent_wait(a, &g) == GRAB_ITEMS) {
+        int count = 0, selected = 0;
+        a->message[0] = '\0';
+        char **items = agent_list(&g, first, agent_key_reasoning(&keys, key), &count, &selected);
+        if (!items) {
+            set_message(a, "Out of memory");
+        } else {
+            int pick = menu_pick_existing(&a->cfg, redraw, a, "Agent reasoning", items, count, selected);
+            if (pick >= 0) {
+                if (agent_key_set_reasoning(&keys, key, pick == 0 ? "" : items[pick], err, sizeof err) != 0 ||
+                    agent_keys_save(&keys, err, sizeof err) != 0)
+                    set_message(a, "%s", err);
+                else
+                    set_message(a, "%s with %s: reasoning %s", key->name, key->model, items[pick]);
+            }
+            free(items);
+        }
+    }
+    grab_stop(&g);
+    agent_keys_clear(&keys);
+}
+
+/* Makes sure there is an active key with a model, asking for what is missing,
+ * and leaves its copy in keys. Returns 1 if so; otherwise keys is wiped. */
+static int agent_key_ready(App *a, AgentKeys *keys)
+{
+    char err[512];
+    if (agent_keys_load(keys, err, sizeof err) != 0) {
+        set_message(a, "%s", err);
+        return 0;
+    }
+    if (!agent_keys_active(keys)) {
+        agent_keys_clear(keys);
+        agent_keys_menu(a);
+        if (agent_keys_load(keys, err, sizeof err) != 0) {
+            set_message(a, "%s", err);
+            return 0;
+        }
+    }
+    AgentKey *key = agent_keys_active(keys);
+    if (key && (key->model[0] || agent_pick_model(a, keys)))
+        return 1;
+    agent_keys_clear(keys);
+    return 0;
+}
+
+static void dataset_agent(App *a)
+{
+    char request[1024] = "", err[512];
+    AgentKeys keys;
+    Grabber g;
+
+    if (!a->list.dir[0]) {
+        set_message(a, "Choose a folder before requesting data");
+        return;
+    }
+    if (!agent_key_ready(a, &keys))
+        return;
+    agent_keys_clear(&keys);                    /* no secret is needed while typing */
+    a->message[0] = '\0';
+    if (!menu_prompt(&a->cfg, redraw, a, "Describe the dataset: ", request, sizeof request))
+        return;
+    if (agent_keys_load(&keys, err, sizeof err) != 0 || !agent_keys_active(&keys)) {
+        agent_keys_clear(&keys);
+        set_message(a, "The agent's key is no longer available");
+        return;
+    }
+    grab_init(&g);
+    const AgentKey *active = agent_keys_active(&keys);
+    int failed = grab_start_dataset(&g, &a->cfg, active, agent_key_reasoning(&keys, active), request,
+                                    err, sizeof err);
+    agent_keys_clear(&keys);
+    if (failed) {
+        set_message(a, "%s", err);
+        return;
+    }
+    if (agent_wait(a, &g) == GRAB_DATASET)
+        dataset_ready(a, &g);
+    grab_stop(&g);
+}
+
+/* The Data menu's lines about the agent. */
+static void agent_menu_items(char *key_item, size_t key_n, char *model_item, size_t model_n,
+                             char *reasoning_item, size_t reasoning_n)
+{
+    AgentKeys keys;
+    char err[512];
+    snprintf(key_item, key_n, "Agent key: none");
+    snprintf(model_item, model_n, "Agent model: none");
+    snprintf(reasoning_item, reasoning_n, "Agent reasoning: Model default");
+    if (agent_keys_load(&keys, err, sizeof err) != 0) {
+        snprintf(key_item, key_n, "Agent key: file invalid");
+    } else {
+        const AgentKey *key = agent_keys_active(&keys);
+        if (key) {
+            snprintf(key_item, key_n, "Agent key: %s", key->name);
+            if (key->model[0])
+                snprintf(model_item, model_n, "Agent model: %s", key->model);
+            if (agent_key_reasoning(&keys, key)[0])
+                snprintf(reasoning_item, reasoning_n, "Agent reasoning: %s", agent_key_reasoning(&keys, key));
+        }
+    }
+    agent_keys_clear(&keys);
+}
+
 int main(int argc, char **argv)
 {
     App app;
@@ -427,6 +806,8 @@ int main(int argc, char **argv)
     app.cfg.swing_strategy=state_load_click_strategy();
     if (!app.cfg.grabber[0])
         grab_default_script(app.cfg.grabber, sizeof app.cfg.grabber, argc > 0 ? argv[0] : NULL);
+    if (!app.cfg.dataset_agent[0])
+        grab_default_agent_script(app.cfg.dataset_agent, sizeof app.cfg.dataset_agent, argc > 0 ? argv[0] : NULL);
     view_init(&app.view);
 
     if (term_init() != 0) {
@@ -496,9 +877,15 @@ int main(int argc, char **argv)
             break;
         }
         case 'd': {
-            char *actions[]={"Import","Generate"};
-            int action=menu_select(&app.cfg,redraw,&app,"Data",actions,2,0);
+            char key_item[128],model_item[192],reasoning_item[64];
+            agent_menu_items(key_item,sizeof key_item,model_item,sizeof model_item,reasoning_item,sizeof reasoning_item);
+            char *actions[]={"Import","Generate","Agent",key_item,model_item,reasoning_item};
+            int action=menu_select(&app.cfg,redraw,&app,"Data",actions,6,0);
             if(action<0)break;
+            if(action==2){dataset_agent(&app);break;}
+            if(action==3){agent_keys_menu(&app);break;}
+            if(action==4){agent_model_menu(&app);break;}
+            if(action==5){agent_reasoning_menu(&app);break;}
             if(action==1) {
                 char *indicators[]={"Classic swing strategy","Classic swing strategy 2","Classic swing strategy 3","3green","bb_strat"};
                 int selected=menu_select(&app.cfg,redraw,&app,"Generate data",indicators,5,0);

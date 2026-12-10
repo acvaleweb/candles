@@ -116,6 +116,79 @@ int grab_start_live(Grabber *g, const Settings *cfg, const char *ticker,
     return start(g, cfg, 0, ticker, NULL, err, errn);
 }
 
+/* args: what follows the script on the command line (at most 7, NULL ended).
+ * The secret goes down the helper's input, where no other process can see it. */
+static int start_agent(Grabber *g, const Settings *cfg, char *const *args, const char *secret,
+                       char *err, size_t errn)
+{
+    if (g->fd >= 0)
+        grab_stop(g);
+    grab_init(g);
+
+    if (!cfg->dataset_agent[0]) {
+        snprintf(err, errn, "No dataset agent configured (dataset_agent.py)");
+        return -1;
+    }
+
+    char line[sizeof ((AgentKey *)0)->secret + 1];
+    int len = snprintf(line, sizeof line, "%s\n", secret);
+    if (len <= 1 || len >= (int)sizeof line) {
+        agent_keys_wipe(line, sizeof line);
+        snprintf(err, errn, "The API key cannot be used");
+        return -1;
+    }
+
+    char *argv[11] = { (char *)(cfg->python[0] ? cfg->python : "python3"), "-u", (char *)cfg->dataset_agent };
+    for (int i = 0; i < 7 && args[i]; i++)
+        argv[3 + i] = args[i];
+    if (spawn(g, argv, err, errn) != 0) {
+        agent_keys_wipe(line, sizeof line);
+        return -1;
+    }
+    g->dataset = 1;
+
+    /* A helper that failed to start has closed its end: that must not kill us.
+     * It said why on its output. The line fits the empty pipe, so this cannot block. */
+    struct sigaction ignore, previous;
+    memset(&ignore, 0, sizeof ignore);
+    ignore.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &ignore, &previous);
+    (void)!write(g->wfd, line, (size_t)len);
+    sigaction(SIGPIPE, &previous, NULL);
+    agent_keys_wipe(line, sizeof line);
+    return 0;
+}
+
+int grab_start_dataset(Grabber *g, const Settings *cfg, const AgentKey *key, const char *reasoning,
+                       const char *request, char *err, size_t errn)
+{
+    if (!request || !request[0]) {
+        snprintf(err, errn, "No dataset described");
+        return -1;
+    }
+    if (!key->model[0]) {
+        snprintf(err, errn, "No model chosen for this key");
+        return -1;
+    }
+    char steps[32];
+    snprintf(steps, sizeof steps, "%d", cfg->agent_max_steps);
+    char *args[] = { "build", (char *)key->vendor, (char *)key->model, (char *)reasoning,
+                     (char *)key->name, steps, (char *)request, NULL };
+    return start_agent(g, cfg, args, key->secret, err, errn);
+}
+
+int grab_start_reasoning(Grabber *g, const Settings *cfg, const AgentKey *key, char *err, size_t errn)
+{
+    char *args[] = { "reasoning", (char *)key->vendor, (char *)key->model, NULL };
+    return start_agent(g, cfg, args, key->secret, err, errn);
+}
+
+int grab_start_models(Grabber *g, const Settings *cfg, const AgentKey *key, char *err, size_t errn)
+{
+    char *args[] = { "models", (char *)key->vendor, NULL };
+    return start_agent(g, cfg, args, key->secret, err, errn);
+}
+
 int grab_fd(const Grabber *g)
 {
     return g->fd;
@@ -230,7 +303,40 @@ static int handle_line(Grabber *g, const char *line, GrabEvent *ev)
         *ev = GRAB_HISTORY;
         return 1;
     }
-    if (strncmp(line, "LIVE ", 5) == 0 && !g->history) {
+    if (g->dataset) {
+        if (strncmp(line, "STATUS ", 7) == 0) {
+            snprintf(g->status, sizeof g->status, "%s", line + 7);
+            *ev = GRAB_STATUS;
+            return 1;
+        }
+        if (strncmp(line, "RESULT ", 7) == 0) {
+            snprintf(g->dataset_note, sizeof g->dataset_note, "%s", line + 7);
+            return 0;
+        }
+        if (strncmp(line, "DESCRIPTION ", 12) == 0) {
+            snprintf(g->dataset_description, sizeof g->dataset_description, "%s", line + 12);
+            return 0;
+        }
+        if (strncmp(line, "GAVE_UP ", 8) == 0) {
+            snprintf(g->err, sizeof g->err, "%s", line + 8);
+            *ev = GRAB_GAVE_UP;
+            return 1;
+        }
+        if (strncmp(line, "ITEM ", 5) == 0) {
+            add_row(g, line + 5);
+            return 0;
+        }
+        if (strcmp(line, "ITEMS_END") == 0) {
+            *ev = GRAB_ITEMS;
+            return 1;
+        }
+        if (strncmp(line, "DATASET ", 8) == 0) {
+            snprintf(g->dataset_path, sizeof g->dataset_path, "%s", line + 8);
+            *ev = GRAB_DATASET;
+            return 1;
+        }
+    }
+    if (strncmp(line, "LIVE ", 5) == 0 && !g->history && !g->dataset) {
         if (parse_live(g, line + 5)) {
             *ev = GRAB_READING;
             return 1;
@@ -341,7 +447,7 @@ GrabEvent grab_poll(Grabber *g)
 
 /* ---------- where the helper script is ---------- */
 
-void grab_default_script(char *out, size_t n, const char *argv0)
+static void script_beside_program(char *out, size_t n, const char *argv0, const char *script)
 {
     char exe[PATH_MAX];
     exe[0] = '\0';
@@ -368,9 +474,19 @@ void grab_default_script(char *out, size_t n, const char *argv0)
 
     char *slash = strrchr(exe, '/');
     if (!slash) {
-        snprintf(out, n, "grabber.py");         /* best guess: the current folder */
+        snprintf(out, n, "%s", script);         /* best guess: the current folder */
         return;
     }
     *slash = '\0';
-    snprintf(out, n, "%s/grabber.py", exe);
+    snprintf(out, n, "%s/%s", exe, script);
+}
+
+void grab_default_script(char *out, size_t n, const char *argv0)
+{
+    script_beside_program(out, n, argv0, "grabber.py");
+}
+
+void grab_default_agent_script(char *out, size_t n, const char *argv0)
+{
+    script_beside_program(out, n, argv0, "dataset_agent.py");
 }
