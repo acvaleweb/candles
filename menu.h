@@ -15,6 +15,19 @@ typedef void (*DrawFn)(void *ctx);
 int menu_prompt(const Settings *cfg, DrawFn draw, void *ctx, const char *label,
                 char *buf, size_t n);
 
+/* The same for a password or API key: the text shows as stars. */
+int menu_prompt_secret(const Settings *cfg, DrawFn draw, void *ctx, const char *label,
+                       char *buf, size_t n);
+
+/* A box in the middle of the screen with wrapped text, muted facts, and an input
+ * line prefilled with buf. Returns 1 on Enter with a non-empty line, 0 on Esc or
+ * Ctrl+C, -1 at the end of the input. */
+int menu_dialog_prompt(const Settings *cfg, DrawFn draw, void *ctx, const char *title, const char *text,
+                       const char *facts, const char *label, char *buf, size_t n);
+
+/* A box in the middle of the screen with wrapped text, until a key is pressed. */
+void menu_dialog(const Settings *cfg, DrawFn draw, void *ctx, const char *title, const char *text);
+
 /* Shared bottom-line text editor: cursor is a byte offset in buf. */
 int menu_edit_key(char *buf, size_t n, size_t *cursor, int key);
 void menu_draw_prompt(const Settings *cfg,const char *label,const char *buf,size_t cursor);

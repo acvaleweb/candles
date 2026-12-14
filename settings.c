@@ -31,6 +31,12 @@ static const char DEFAULT_FILE[] =
     "# python  = /usr/bin/python3\n"
     "# grabber = /full/path/to/grabber.py\n"
     "\n"
+    "# the dataset agent (d, Agent) is dataset_agent.py, also in the same folder as\n"
+    "# the candles program and run with the same python. To use another copy:\n"
+    "# dataset_agent = /full/path/to/dataset_agent.py\n"
+    "# how many model turns the agent may take on one request:\n"
+    "agent_max_steps = 264\n"
+    "\n"
     "# indicators (toggle in the program: k volume, b bollinger, r rsi)\n"
     "volume_ma_len = 20\n"
     "bb_len        = 20\n"
@@ -102,6 +108,8 @@ static void set_defaults(Settings *s)
     parse_color("#ff9800", &s->market);
     s->python[0] = '\0';
     s->grabber[0] = '\0';
+    s->dataset_agent[0] = '\0';
+    s->agent_max_steps = 264;
     s->volume_ma_len = 20;
     s->bb_len = 20;
     s->bb_std = 2.0;
@@ -117,7 +125,7 @@ static void set_defaults(Settings *s)
  * caller does not try to read it as a color. Invalid values are ignored. */
 static int apply_number(Settings *s, const char *key, const char *val)
 {
-    static const char *const names[] = { "volume_ma_len", "bb_len", "bb_std",
+    static const char *const names[] = { "agent_max_steps", "volume_ma_len", "bb_len", "bb_std",
                                          "rsi_len", "rsi_upper", "rsi_lower" };
     double *swing=NULL;double minimum=0,maximum=1;
     if(!strcmp(key,"swing_rsi_weight"))swing=&s->swing_rsi_weight;
@@ -140,7 +148,8 @@ static int apply_number(Settings *s, const char *key, const char *val)
     if (end == val || *end != '\0' || v - v != 0)
         return 1;
 
-    if      (strcmp(key, "volume_ma_len") == 0) { if (v >= 1 && v <= 5000) s->volume_ma_len = (int)v; }
+    if      (strcmp(key, "agent_max_steps") == 0) { if (v >= 1 && v <= INT_MAX) s->agent_max_steps = (int)v; }
+    else if (strcmp(key, "volume_ma_len") == 0) { if (v >= 1 && v <= 5000) s->volume_ma_len = (int)v; }
     else if (strcmp(key, "bb_len") == 0)        { if (v >= 1 && v <= 5000) s->bb_len = (int)v; }
     else if (strcmp(key, "bb_std") == 0)        { if (v > 0 && v <= 100)   s->bb_std = v; }
     else if (strcmp(key, "rsi_len") == 0)       { if (v >= 1 && v <= 5000) s->rsi_len = (int)v; }
@@ -184,8 +193,9 @@ void settings_load(Settings *s)
         char *val = trim(eq + 1);
 
         /* paths: everything after the "=", so they may contain spaces */
-        if (strcmp(key, "python") == 0 || strcmp(key, "grabber") == 0) {
-            char *dst = key[0] == 'p' ? s->python : s->grabber;
+        if (strcmp(key, "python") == 0 || strcmp(key, "grabber") == 0 ||
+            strcmp(key, "dataset_agent") == 0) {
+            char *dst = key[0] == 'p' ? s->python : key[0] == 'g' ? s->grabber : s->dataset_agent;
             if (strlen(val) < PATH_MAX)
                 strcpy(dst, val);
             continue;

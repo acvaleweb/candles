@@ -107,7 +107,13 @@ static void base_name(const char *source, char out[128])
 int data_import(const char *folder, const char *source, char *imported_name,
                 size_t name_n, char *err, size_t errn)
 {
-    DataSeries data={0}; char base[128]; base_name(source,base);
+    return data_import_as(folder,source,source,imported_name,name_n,err,errn);
+}
+
+int data_import_as(const char *folder, const char *source, const char *wanted, char *imported_name,
+                   size_t name_n, char *err, size_t errn)
+{
+    DataSeries data={0}; char base[128]; base_name(wanted,base);
     /* Load directly first; it validates the selected source without requiring
        it to already be under the application's data directory. */
     FILE *f=fopen(source,"r"); if(!f){snprintf(err,errn,"Cannot open data: %s",strerror(errno));return -1;}
@@ -123,4 +129,24 @@ int data_import(const char *folder, const char *source, char *imported_name,
     FILE *out=fopen(file,"w");if(!out){data_free(&data);snprintf(err,errn,"Cannot save data: %s",strerror(errno));return -1;}
     fprintf(out,"date,value\n");for(int i=0;i<data.count;i++)fprintf(out,"%s,%.17g\n",data.points[i].date,data.points[i].value);fclose(out);
     snprintf(imported_name,name_n,"%s",name);data_free(&data);return 0;
+}
+
+int data_save_sources(const char *folder, const char *name, const char *source,
+                      char *err, size_t errn)
+{
+    char path[PATH_MAX], buffer[4096];
+    if (snprintf(path,sizeof path,"%s/data/%s.sources.txt",folder,name) >= (int)sizeof path) {
+        snprintf(err,errn,"Data path too long"); return -1;
+    }
+    FILE *in=fopen(source,"r");
+    if (!in) { snprintf(err,errn,"Cannot open sources: %s",strerror(errno)); return -1; }
+    FILE *out=fopen(path,"w");
+    if (!out) { fclose(in); snprintf(err,errn,"Cannot save sources: %s",strerror(errno)); return -1; }
+    size_t n; int failed=0;
+    while ((n=fread(buffer,1,sizeof buffer,in))>0) if (fwrite(buffer,1,n,out)!=n) failed=1;
+    if (ferror(in)) failed=1;
+    fclose(in);
+    if (fclose(out)) failed=1;
+    if (failed) { unlink(path); snprintf(err,errn,"Cannot save sources: %s",strerror(errno)); return -1; }
+    return 0;
 }

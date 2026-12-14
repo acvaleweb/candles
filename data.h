@@ -33,4 +33,13 @@ void data_free(DataSeries *data);
 int data_import(const char *folder, const char *source, char *imported_name,
                 size_t name_n, char *err, size_t errn);
 
+/* The same, naming the series after wanted instead of the source. */
+int data_import_as(const char *folder, const char *source, const char *wanted, char *imported_name,
+                   size_t name_n, char *err, size_t errn);
+
+/* Keeps a text file beside an imported series, as <name>.sources.txt in the data
+ * directory (dataset agent: where the numbers came from). Listings ignore it. */
+int data_save_sources(const char *folder, const char *name, const char *source,
+                      char *err, size_t errn);
+
 #endif
